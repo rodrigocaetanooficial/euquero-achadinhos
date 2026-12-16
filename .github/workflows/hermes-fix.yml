@@ -1,0 +1,224 @@
+name: Hermes fix
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'diagnose = capture reports only, no changes; apply = sync + fix + backfill'
+        required: true
+        default: diagnose
+        type: choice
+        options:
+          - diagnose
+          - apply
+      regen_now:
+        description: '(apply only) run hermes_daily.py once to populate the queue for today; uses sudo bash for the write since /docker/hermes-queue is root-owned'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  hermes:
+    runs-on: [self-hosted, euquero-vps]
+    timeout-minutes: 10
+
+    steps:
+      - name: Fix work dir permissions
+        if: always()
+        run: |
+          sudo chown -R runner:runner "${{ github.workspace }}" 2>/dev/null || true
+
+      - name: Set repo root for downstream steps
+        run: |
+          echo "REPO_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+
+      - name: Diagnose (read-only)
+        if: github.event.inputs.mode == 'diagnose'
+        run: |
+          echo "=== System date / tz ==="
+          date -u
+          date
+          cat /etc/timezone 2>/dev/null || echo "no /etc/timezone"
+          readlink /etc/localtime 2>/dev/null || echo "no /etc/localtime"
+
+          echo "=== running cron tables ==="
+          for f in /etc/crontab /etc/cron.d/*; do
+            [ -f "$f" ] || continue
+            echo "--- $f ---"
+            grep -v '^[[:space:]]*$\|^#' "$f" || true
+          done 2>/dev/null
+          crontab -l 2>/dev/null || echo "(no root crontab)"
+          crontab -u runner -l 2>/dev/null || echo "(no runner crontab)"
+
+          echo "=== /opt tree (hermes + consume) ==="
+          ls -la /opt/hermes-daily/ 2>/dev/null || echo "NO /opt/hermes-daily"
+          ls -la /opt/hermes-consume.sh 2>/dev/null || echo "NO /opt/hermes-consume.sh"
+
+          echo "=== queue dir ==="
+          ls -la /docker/hermes-queue/ 2>/dev/null || echo "NO /docker/hermes-queue"
+          [ -f /docker/hermes-queue/daily.json ] && head -40 /docker/hermes-queue/daily.json || echo "(no queue file)"
+
+          echo "=== hermes-daily.log tail ==="
+          tail -80 /var/log/hermes-daily.log 2>/dev/null || echo "NO LOG"
+
+          echo "=== installed scripts (hash + first lines) ==="
+          shasum /opt/hermes-daily/hermes_daily.py 2>/dev/null && head -5 /opt/hermes-daily/hermes_daily.py || true
+          shasum /opt/hermes-consume.sh 2>/dev/null && cat /opt/hermes-consume.sh || true
+
+          echo "=== repo versions ==="
+          shasum "$REPO_ROOT/video-proxy/hermes_daily.py"
+          shasum "$REPO_ROOT/ops/hermes/hermes-consume.sh"
+
+          echo "=== python3 + requests ==="
+          which python3 || echo "no python3"
+          python3 --version 2>/dev/null || true
+          python3 -c "import requests; print('requests', requests.__version__)" 2>&1 || echo "requests NOT installed"
+
+          echo "=== last consume attempts (syslog) ==="
+          grep -i 'hermes-consume\|hermes_daily' /var/log/syslog /var/log/cron.log /var/log/cron 2>/dev/null | tail -40 || echo "(no cron logs readable)"
+
+          echo "=== next-server reachable? ==="
+          # /api/hermes/status requires ?executionId= and returns 400 when missing,
+          # so it's a useless liveness probe. /api/hermes/queue is the cheapest
+          # always-handled endpoint.
+          curl -s -m 5 -o /dev/null -w "queue=%{http_code} " "http://127.0.0.1:3003/api/hermes/queue"
+          curl -s -m 5 -o /dev/null -w "status=%{http_code}\n" "http://127.0.0.1:3003/api/hermes/status" || true
+
+          echo "=== diagnose complete ==="
+
+      - name: Apply fix (mutates server)
+        if: github.event.inputs.mode == 'apply'
+        env:
+          SHOPEE_PUBLISHER_API_KEY: ${{ secrets.SHOPEE_PUBLISHER_API_KEY }}
+        run: |
+          set -euo pipefail
+          REPO="${REPO_ROOT:-$GITHUB_WORKSPACE}"
+          BIN=/usr/bin/python3
+
+          echo "=== 1. install python3-requests if missing ==="
+          if ! "$BIN" -c "import requests" 2>/dev/null; then
+            sudo apt-get install -y python3-requests || true
+          fi
+          "$BIN" -c "import requests; print('requests', requests.__version__)" || { echo "requests STILL missing"; exit 1; }
+
+          echo "=== 2. sync scripts (preserve perms, skip if already canonical) ==="
+          # /opt/hermes-daily was made by root and is not writable by runner;
+          # install -d would fail under set -e. Don't try to recreate.
+          if [ ! -d /opt/hermes-daily ]; then
+            echo "MISSING /opt/hermes-daily (root-created expected); investigate"
+            exit 1
+          fi
+          # curation.py e test_curation.py vivem no mesmo diretorio do
+          # hermes_daily.py porque ele importa `curation` — sem o arquivo la,
+          # o pipeline morre com ModuleNotFoundError no proximo cron.
+          for extra in curation.py test_curation.py; do
+            sudo /bin/bash -c "install -m 0644 \"$REPO/video-proxy/$extra\" /opt/hermes-daily/$extra"
+            echo "$extra UPDATED"
+          done
+          REPO_HASH=$(git hash-object "$REPO/video-proxy/hermes_daily.py")
+          DEST_HASH=$(git hash-object /opt/hermes-daily/hermes_daily.py 2>/dev/null || echo none)
+          if [ "$REPO_HASH" != "$DEST_HASH" ]; then
+            # hermes_daily.py is root-owned; install -m 0755 may fail if perms
+            # refuse overwrite. Escalate only this single write via the
+            # sudoers-allowlisted /bin/bash shell.
+            sudo /bin/bash -c "install -m 0755 '$REPO/video-proxy/hermes_daily.py' /opt/hermes-daily/hermes_daily.py"
+            echo "hermes_daily.py UPDATED $DEST_HASH -> $REPO_HASH"
+          else
+            echo "hermes_daily.py already canonical ($REPO_HASH); skipped"
+          fi
+          # /opt/hermes-consume.sh was the file with the wrong TZ + missing
+          # Bearer header; runtime needs it overwritten regardless of hash.
+          sudo /bin/bash -c "install -m 0755 '$REPO/ops/hermes/hermes-consume.sh' /opt/hermes-consume.sh"
+          shasum /opt/hermes-daily/hermes_daily.py /opt/hermes-consume.sh
+
+          echo "=== 3. runtime sanity (workdir has writable space + queue dir owned by runner) ==="
+          touch /opt/hermes-daily/.write_test && rm /opt/hermes-daily/.write_test || { echo "/opt/hermes-daily not writable by runner"; exit 1; }
+          # /docker/hermes-queue was created by root during the install image and
+          # is not writable by runner. Without this chown, today's cron
+          # (`0 10 UTC` = `0 7 BRT`) silently fails inside hermes_daily.py →
+          # save_queue with PermissionError so the queue is never refreshed.
+          sudo /bin/chown -R runner:runner /docker/hermes-queue 2>/dev/null || echo "WARN: could not chown /docker/hermes-queue (non-fatal; regen-now below will escalate)"
+          # hermes_daily.py's internal LOG_FILE points inside its script dir
+          # (`Path(__file__).parent / "hermes_daily.log"`); the script aborts with
+          # PermissionError the moment it tries to log if that file is root-owned.
+          sudo /bin/chown -R runner:runner /opt/hermes-daily 2>/dev/null || echo "WARN: could not chown /opt/hermes-daily (non-fatal)"
+          sudo /bin/chown -R runner:runner /var/log/hermes-daily.log /var/log/hermes-consume.log 2>/dev/null || echo "WARN: could not chown /var/log/hermes-*.log (non-fatal; logs will stay root-owned)"
+
+          echo "=== 4. reboot crontab to UTC-aligned schedule ==="
+          # Drop any previous hermes-related root crontab entries, then add the
+          # canonical schedule that the repo's README documents.
+          tmp=$(mktemp)
+          if crontab -l >/dev/null 2>&1; then
+            crontab -l 2>/dev/null \
+              | grep -vE 'hermes_daily|hermes-consume' \
+              || true > "$tmp"
+          else
+            : > "$tmp"
+          fi
+          { printf '%s\n' \
+              "# Hermes pipeline (managed by ops/hermes)" \
+              "SHOPEE_PUBLISHER_API_KEY=${SHOPEE_PUBLISHER_API_KEY}" \
+              "PORT=3003" \
+              "PATH=/usr/local/bin:/usr/bin:/bin" \
+              "0 10 * * * $BIN /opt/hermes-daily/hermes_daily.py >> /var/log/hermes-daily.log 2>&1" \
+              "*/1 11-23 * * * /opt/hermes-consume.sh >> /var/log/hermes-consume.log 2>&1" \
+              "*/1 0-3 * * * /opt/hermes-consume.sh >> /var/log/hermes-consume.log 2>&1"; \
+          } >> "$tmp"
+          crontab "$tmp"
+          echo "--- new crontab ---"
+          crontab -l
+
+          echo "=== 5. drain any pre-fix backlog (DO NOT regen queue first) ==="
+          if [ -f /docker/hermes-queue/daily.json ]; then
+            pending_count=$(python3 -c "import json; q=json.load(open('/docker/hermes-queue/daily.json')); print(sum(1 for p in q['products'] if p['status']=='pending'))" 2>/dev/null || echo "?")
+            echo "pending before drain: $pending_count"
+            for i in $(seq 1 20); do
+              resp=$(curl -s -m 320 \
+                -H "Authorization: Bearer ${SHOPEE_PUBLISHER_API_KEY}" \
+                -X POST -H 'Content-Type: application/json' \
+                -d "{\"source\":\"hermes-fix-backfill\"}" \
+                "http://127.0.0.1:3003/api/hermes/consume" 2>/dev/null) || break
+              echo "tick $i: $resp"
+              # Stop on "Fila vazia", 404, or ok:false
+              case "$resp" in
+                *Fila\ vazia*|*404*|*"ok":false*) break ;;
+              esac
+              sleep 1
+            done
+          else
+            echo "no queue file present; nothing to drain"
+          fi
+
+          echo "=== 6. ensure today's queue exists (regen only if today's missing) ==="
+          today_brt=$(TZ=America/Sao_Paulo date +%Y-%m-%d)
+          queue_date=$(python3 -c "import json; print(json.load(open('/docker/hermes-queue/daily.json')).get('date',''))" 2>/dev/null || echo "")
+          if [ "$queue_date" != "$today_brt" ]; then
+            echo "queue date '$queue_date' != today '$today_brt' — regenerating"
+            "$BIN" /opt/hermes-daily/hermes_daily.py >> /var/log/hermes-daily.log 2>&1 || { echo "regen failed"; tail -20 /var/log/hermes-daily.log; }
+            tail -8 /var/log/hermes-daily.log
+          else
+            echo "queue already current; no regen"
+          fi
+
+          if [ "${{ github.event.inputs.regen_now }}" = "true" ]; then
+            echo "=== 6a. regen-now requested: forcing a fresh queue for today ==="
+            # chown above is best-effort; if it failed we still need to write
+            # today, so escalate the regen through the sudoers-allowlisted
+            # /bin/bash.
+            if ! touch /docker/hermes-queue/.write_test 2>/dev/null; then
+              echo "queue dir not writable by runner; escalating regen via sudo /bin/bash"
+              sudo /bin/bash -c "$BIN /opt/hermes-daily/hermes_daily.py >> /var/log/hermes-daily.log 2>&1 && chown runner:runner /var/log/hermes-daily.log"
+            else
+              "$BIN" /opt/hermes-daily/hermes_daily.py >> /var/log/hermes-daily.log 2>&1 || { echo "regen-now failed"; tail -20 /var/log/hermes-daily.log; }
+              rm -f /docker/hermes-queue/.write_test
+            fi
+            tail -20 /var/log/hermes-daily.log 2>/dev/null || true
+          fi
+
+          echo "=== 7. queue state after ==="
+          if [ -f /docker/hermes-queue/daily.json ]; then
+            ls -la /docker/hermes-queue/daily.json
+            python3 -c "import json; q=json.load(open('/docker/hermes-queue/daily.json')); ps=[p['status'] for p in q['products']]; print('total:',len(ps),'pending:',ps.count('pending'),'published:',ps.count('published'))"
+          fi
+
+          echo "=== apply complete ==="

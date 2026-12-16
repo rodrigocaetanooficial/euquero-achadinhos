@@ -1,0 +1,247 @@
+generator client {
+  provider = "prisma-client-js"
+  previewFeatures = ["driverAdapters"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ========== Auth & Users ==========
+
+model User {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  name         String
+  email        String?
+  avatar       String?
+  passwordHash String
+  role         String   @default("user") // "admin" | "user"
+  apiKey       String   @unique
+  language     String   @default("en") // idioma padrao deste usuario: "en" | "pt"
+  enabled      Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  platforms  UserPlatform[]
+  executions Execution[]
+  sessions   Session[]
+  accounts   Account[]
+  scheduledPosts ScheduledPost[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refreshToken      String?
+  accessToken       String?
+  expiresAt         Int?
+  tokenType         String?
+  scope             String?
+  idToken           String?
+  sessionState      String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ========== Platforms ==========
+
+model UserPlatform {
+  id        String   @id @default(cuid())
+  userId    String
+  platform  String   // "whatsapp" | "facebook" | "instagram" | "telegram" | "tiktok" | "pinterest" | "youtube-shorts"
+  enabled   Boolean  @default(true)
+  config    String   @default("{}") // JSON: { apiKey?, phoneId?, channelUsername?, sheetId?, overlayId?, musicId?, musicMode? }
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, platform])
+}
+
+// ========== Executions ==========
+
+model Execution {
+  id                   String   @id @default(cuid())
+  userId               String
+  url                  String
+  productName          String?
+  productImage         String?
+  status               String   @default("pending") // "pending" | "running" | "success" | "partial" | "failed"
+  source               String   @default("manual")  // "manual" | "hermes" | "api" | "scheduler"
+  totalPlatforms       Int      @default(0)
+  successfulPlatforms  Int      @default(0)
+  convertVideo         Boolean  @default(false)
+  videoAudio           String?  // "random" | songId | null
+  linkId               String?
+  createdAt            DateTime @default(now())
+  finishedAt           DateTime?
+
+  user    User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  link    Link?             @relation(fields: [linkId], references: [id], onDelete: SetNull)
+  results ExecutionResult[]
+  errors  Error[]
+}
+
+model ExecutionResult {
+  id          String   @id @default(cuid())
+  executionId String
+  platform    String
+  status      String   // "success" | "failed" | "skipped"
+  errorMessage String?
+  publishedUrl String?
+  duration    Int?     // ms
+  createdAt   DateTime @default(now())
+
+  execution Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+
+  @@index([platform, publishedUrl])
+}
+
+// ========== Links ==========
+
+model Link {
+  id          String   @id @default(cuid())
+  userId      String
+  productUrl  String
+  productName String?
+  shortCode   String   @unique
+  createdAt   DateTime @default(now())
+
+  clicks     LinkClick[]
+  executions Execution[]
+
+  @@index([shortCode])
+}
+
+model LinkClick {
+  id        String   @id @default(cuid())
+  linkId    String
+  platform  String?  // "whatsapp" | "facebook" | "instagram" | "telegram" | "tiktok" | "direct"
+  country   String?
+  referrer  String?
+  ipHash    String?
+  createdAt DateTime @default(now())
+
+  link Link @relation(fields: [linkId], references: [id], onDelete: Cascade)
+
+  @@index([linkId])
+  @@index([createdAt])
+}
+
+// ========== Errors ==========
+
+model Error {
+  id          String   @id @default(cuid())
+  executionId String?
+  level       String   // "critical" | "error" | "warning"
+  message     String
+  details     String?
+  source      String?  // "whatsapp" | "api" | "system" etc
+  count       Int      @default(1)
+  timestamp   DateTime @default(now())
+
+  execution Execution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+
+  @@index([level])
+  @@index([timestamp])
+}
+
+// ========== Media ==========
+
+model MediaAsset {
+  id         String   @id @default(cuid())
+  userId     String
+  type       String   // "overlay" | "music"
+  name       String
+  size       Int
+  mimeType   String?
+  dimensions String?  // "400x200" for images
+  duration   String?  // "0:30" for music
+  storageKey String   @unique // path or key for file storage
+  createdAt  DateTime @default(now())
+
+  @@index([userId, type])
+}
+
+// ========== System Config ==========
+
+model SystemConfig {
+  id    String @id @default(cuid())
+  key   String @unique
+  value String
+
+  @@index([key])
+}
+
+// ========== Affiliate Conversions ==========
+
+model Conversion {
+  id              String   @id @default(cuid())
+  userId          String?
+  itemId          String?
+  shortCode       String?
+  orderId         String   @unique
+  commissionCents Int      @default(0)
+  orderAmountCents Int     @default(0)
+  status          String   @default("pending") // "pending" | "approved" | "paid" | "rejected"
+  currency        String   @default("BRL")
+  raw             String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([userId])
+  @@index([createdAt])
+  @@index([status])
+}
+
+// ========== Comment auto-replies ==========
+// Comentários já respondidos (dedupe do poll do Facebook; evita reenviar DM).
+model CommentReply {
+  id        String   @id @default(cuid())
+  platform  String   // "facebook" | "instagram"
+  commentId String   @unique
+  postId    String?
+  createdAt DateTime @default(now())
+
+  @@index([platform, createdAt])
+}
+
+// ========== Scheduled Posts ==========
+
+model ScheduledPost {
+  id           String   @id @default(cuid())
+  userId       String
+  productUrl   String
+  productName  String?
+  productImage String?
+  platforms    String   // JSON string contendo as plataformas selecionadas (ex: ["whatsapp", "telegram"])
+  scheduledFor DateTime
+  status       String   @default("pending") // "pending" | "executed" | "failed"
+  executionId  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([scheduledFor])
+  @@index([status])
+}
+

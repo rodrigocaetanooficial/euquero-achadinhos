@@ -1,0 +1,14 @@
+User-agent: *
+Allow: /
+Disallow: /login
+Disallow: /publish
+Disallow: /settings
+Disallow: /analytics
+Disallow: /scheduler
+Disallow: /executions
+Disallow: /legacy
+Disallow: /users
+Disallow: /profile
+Disallow: /api/
+
+Sitemap: https://example.com/sitemap.xml

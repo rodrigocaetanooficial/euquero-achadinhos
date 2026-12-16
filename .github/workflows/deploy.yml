@@ -1,0 +1,27 @@
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Um push pode gerar DUAS entregas do mesmo evento. Sem esta fila os dois
+# deploys rodam juntos na VPS, dois `next build` escrevem no mesmo .next e o
+# build morre em "Collecting page data" — deixando o app parado (visto em 29/09).
+concurrency:
+  group: deploy-vps-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script: bash /opt/shopee-publisher-v3/deploy.sh

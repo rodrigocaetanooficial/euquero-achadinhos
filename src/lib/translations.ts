@@ -1,0 +1,62 @@
+export const translations = {
+  pt: {
+    sidebar: {
+      warRoom: "War Room",
+      executions: "Execuções",
+      links: "Links",
+      scheduler: "Agendador",
+      media: "Mídia",
+      overlays: "Overlays",
+      music: "Músicas",
+      analytics: "Analytics",
+      curation: "Curadoria Inteligente",
+      settings: "Configurações",
+      platforms: "Plataformas",
+      llm: "LLM",
+      general: "Geral",
+      automation: "Automação Hermes",
+      webhook: "Webhook",
+      integrations: "Integrações",
+      diagnostics: "Diagnóstico",
+      users: "Usuários",
+      createUser: "Criar Usuário",
+      language: "Idioma",
+      menuSection: "Menu",
+      systemSection: "Sistema",
+      logout: "Sair",
+      admin: "Administrador",
+      user: "Usuário",
+    }
+  },
+  en: {
+    sidebar: {
+      warRoom: "War Room",
+      executions: "Executions",
+      links: "Links",
+      scheduler: "Scheduler",
+      media: "Media",
+      overlays: "Overlays",
+      music: "Music",
+      analytics: "Analytics",
+      curation: "Smart Curation",
+      settings: "Settings",
+      platforms: "Platforms",
+      llm: "LLM",
+      general: "General",
+      automation: "Hermes Automation",
+      webhook: "Webhook",
+      integrations: "Integrations",
+      diagnostics: "Diagnostics",
+      users: "Users",
+      createUser: "Create User",
+      language: "Language",
+      menuSection: "Menu",
+      systemSection: "System",
+      logout: "Logout",
+      admin: "Administrator",
+      user: "User",
+    }
+  }
+}
+
+export type Language = "pt" | "en"
